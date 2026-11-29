@@ -64,15 +64,32 @@ jobs:
 
       - name: Fetch Dynarmic (the zip ships the submodule folder empty)
         run: |
+          set -eu
           cd zb
           rm -rf third_party/dynarmic
-          git clone --recurse-submodules https://github.com/Vita3K/dynarmic third_party/dynarmic
-          git -C third_party/dynarmic checkout "$DYNARMIC_COMMIT"
-          git -C third_party/dynarmic submodule update --init --recursive
-          git -C third_party/dynarmic apply \
-            ../patches/dynarmic-0001-thumb32-armv8.patch \
-            ../patches/dynarmic-0002-asimd-narrowing.patch
-          git -C third_party/dynarmic log -1 --oneline
+          mkdir -p third_party/dynarmic
+          cd third_party/dynarmic
+          git init -q
+          git remote add origin https://github.com/Vita3K/dynarmic
+          # Fetch the pinned commit directly instead of cloning the default branch.
+          ok=0
+          for attempt in 1 2 3; do
+            if git fetch --depth 1 origin "$DYNARMIC_COMMIT"; then ok=1; break; fi
+            echo "fetch attempt $attempt failed, retrying"; sleep 15
+          done
+          [ "$ok" = 1 ] || { echo "::error::cannot fetch Dynarmic $DYNARMIC_COMMIT"; exit 1; }
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          ok=0
+          for attempt in 1 2 3; do
+            if git submodule update --init --recursive --depth 1 || git submodule update --init --recursive; then
+              ok=1; break
+            fi
+            echo "submodule attempt $attempt failed, retrying"; sleep 15
+          done
+          [ "$ok" = 1 ] || { echo "::error::cannot fetch the Dynarmic submodules"; exit 1; }
+          git apply ../patches/dynarmic-0001-thumb32-armv8.patch ../patches/dynarmic-0002-asimd-narrowing.patch
+          git log -1 --oneline
+          ls externals
 
       - name: Install the Android NDK
         run: |
