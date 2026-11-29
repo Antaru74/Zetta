@@ -1,1 +1,176 @@
+name: Build ZettaBridge
 
+# Extracts ZettaBridge-main-patched.zip from the repository root, builds the Android arm64
+# core, the arm32 guest runtime and the launcher APK, then uploads the APK as an artifact.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ZettaBridge-main-patched.zip
+      - .github/workflows/build-zettabridge.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-zettabridge-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIP_NAME: ZettaBridge-main-patched.zip
+  NDK_VERSION: r29
+  NDK_HOST: linux-x86_64
+  # Pinned in third_party/README.md of the source.
+  DYNARMIC_COMMIT: 86458a0bd369d63ba4c2ef812cacbb6c9080c065
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL" || true
+          df -h /
+
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libboost-dev e2fsprogs unzip curl python3 git
+
+      - name: Extract the source zip
+        run: |
+          test -f "$ZIP_NAME" || { echo "::error::$ZIP_NAME not found in the repository root"; exit 1; }
+          rm -rf zb zb_unzip
+          mkdir zb zb_unzip
+          unzip -q "$ZIP_NAME" -d zb_unzip
+          # The zip holds one top-level folder (ZettaBridge-main); without it, use the root.
+          if [ "$(find zb_unzip -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] \
+              && [ -d "$(find zb_unzip -mindepth 1 -maxdepth 1)" ]; then
+            cp -a "$(find zb_unzip -mindepth 1 -maxdepth 1)"/. zb/
+          else
+            cp -a zb_unzip/. zb/
+          fi
+          rm -rf zb_unzip
+          test -f zb/CMakeLists.txt || { echo "::error::CMakeLists.txt not found after extraction"; exit 1; }
+          chmod +x zb/tools/*.sh zb/tools/*.py zb/android/launcher/gradlew
+          ls zb
+
+      - name: Fetch Dynarmic (the zip ships the submodule folder empty)
+        run: |
+          cd zb
+          rm -rf third_party/dynarmic
+          git clone --recurse-submodules https://github.com/Vita3K/dynarmic third_party/dynarmic
+          git -C third_party/dynarmic checkout "$DYNARMIC_COMMIT"
+          git -C third_party/dynarmic submodule update --init --recursive
+          git -C third_party/dynarmic apply \
+            ../patches/dynarmic-0001-thumb32-armv8.patch \
+            ../patches/dynarmic-0002-asimd-narrowing.patch
+          git -C third_party/dynarmic log -1 --oneline
+
+      - name: Install the Android NDK
+        run: |
+          curl -fL --retry 3 -o ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q ndk.zip -d "$HOME"
+          rm -f ndk.zip
+          test -d "$HOME/android-ndk-${NDK_VERSION}"
+          echo "NDK=$HOME/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache the arm32 sysroot
+        id: sysroot-cache
+        uses: actions/cache@v4
+        with:
+          path: zb/sysroot
+          key: sysroot-${{ hashFiles('zb/tools/extract_sysroot.sh') }}
+
+      - name: Extract the arm32 sysroot from the GSI
+        if: steps.sysroot-cache.outputs.cache-hit != 'true'
+        run: |
+          cd zb
+          tools/extract_sysroot.sh
+          rm -rf .cache
+          df -h /
+
+      - name: Build the Android arm64 core
+        run: |
+          cd zb
+          mkdir -p build/boost-headers
+          ln -sfn /usr/include/boost build/boost-headers/boost
+          cmake -S . -B build/android-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release -DZB_BUILD_TESTS=OFF \
+            -DBoost_INCLUDE_DIR="$PWD/build/boost-headers"
+          ninja -C build/android-arm64 zbridge zbproxy
+
+      - name: Build the arm32 guest runtime
+        run: |
+          cd zb
+          tools/build_guest.sh
+
+      - name: Assemble the launcher bundle
+        run: |
+          cd zb
+          tools/make_launcher_bundle.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Prepare signing
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            mkdir -p "$HOME/.zettabridge"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$HOME/.zettabridge/release.jks"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$HOME/.zettabridge/release.jks" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" \
+              > "$HOME/.zettabridge/signing.properties"
+            echo "variant=Release" >> "$GITHUB_OUTPUT"
+            echo "Signing with the release keystore from secrets."
+          else
+            echo "variant=Debug" >> "$GITHUB_OUTPUT"
+            echo "::warning::No KEYSTORE_BASE64 secret: building a debug-signed APK. Its signature changes on every run, so uninstall the previous build before installing a new one."
+          fi
+
+      - name: Build the launcher APK
+        run: |
+          cd zb/android/launcher
+          ./gradlew --no-daemon --stacktrace assemble${{ steps.signing.outputs.variant }}
+
+      - name: Collect the APK
+        run: |
+          cd zb
+          APK=$(find android/launcher/app/build/outputs/apk -name '*.apk' | head -n 1)
+          test -n "$APK" || { echo "::error::no APK produced"; exit 1; }
+          mkdir -p out
+          cp "$APK" "out/ZettaBridge-${{ steps.signing.outputs.variant }}-${{ github.run_number }}.apk"
+          (cd out && sha256sum *.apk | tee SHA256SUMS.txt)
+          ls -la out
+
+      - name: Upload the APK as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZettaBridge-apk-${{ github.run_number }}
+          path: zb/out/*
+          if-no-files-found: error
+          retention-days: 30
